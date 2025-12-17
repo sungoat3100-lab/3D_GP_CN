@@ -1,0 +1,214 @@
+program gp_cn_3d
+    implicit none
+
+    integer, parameter :: nx = 64
+    integer, parameter :: ny = 64
+    integer, parameter :: nz = 64
+    
+    real(8), parameter :: L = 20.0d0   ! 系の幅
+    real(8), parameter :: g = 5.0d0    ! 相互作用
+    real(8), parameter :: dt = 0.001d0 ! 時間刻み
+
+    ! 収束判定用パラメーター
+    integer, parameter :: max_iter_main = 10000
+
+    real(8), parameter :: epsilon_main = 1.0d-10
+    real(8), parameter :: epsilon_sub = 1.0d-10
+
+    real(8) :: x(nx), y(ny), z(nz)
+    real(8) :: pot_V(nx, ny, nz)
+    complex(8) :: psi_n(nx, ny, nz)
+    complex(8) :: psi_np1(nx, ny, nz)
+    complex(8) :: psi_iter(nx, ny, nz)
+    complex(8) :: psi_iter_new(nx, ny, nz)
+
+    real(8) :: dx, dy, dz, pi, mu, norm_psi
+    real(8) :: delta_main, delta_sub
+    integer :: n_main, n_sub, i, j, k
+
+    complex(8) :: rhs_n, rhs_iter, denominator, neighbors_n, neighbors_iter
+    real(8) :: v_ijk_n, v_ijk_iter
+    
+    ! エネルギー計算用
+    real(8) :: E_kin, E_pot, E_int, E_total
+    complex(8) :: laplacian
+
+    ! 初期化
+    pi = acos(-1.0d0)
+
+    ! 等方的なグリッドを仮定
+    dx = L / real(nx, 8)
+    dy = L / real(ny, 8)
+    dz = L / real(nz, 8)
+
+    print *, "3D Crank-Nicolson 虚時間発展"
+
+    ! 位置とポテンシャルの設定
+    do k = 1, nz
+        do j = 1, ny
+            do i = 1, nx
+                x(i) = (i - 1) * dx - L / 2.0d0
+                y(j) = (j - 1) * dy - L / 2.0d0
+                z(k) = (k - 1) * dz - L / 2.0d0
+                ! 3次元調和ポテンシャル V = 1/4 * (x^2 + y^2 + z^2)
+                pot_V(i,j,k) = 0.25d0 * (x(i)**2 + y(j)**2 + z(k)**2)
+                
+                ! 初期状態: ガウス分布
+                psi_n(i,j,k) = (1.0d0 / (2.0d0 * pi)**0.25d0) * exp(-(x(i)**2 + y(j)**2 + z(k)**2) / 4.0d0)   !  ψ = 1/(2π)^1/4 e^-x^2 /4
+            
+            end do
+        end do
+    end do
+
+    ! 境界条件 
+    psi_n(1,:,:) = 0.0d0; psi_n(nx,:,:) = 0.0d0   ! : xが1であるようなyとzについてすべて0にする.
+    psi_n(:,1,:) = 0.0d0; psi_n(:,ny,:) = 0.0d0
+    psi_n(:,:,1) = 0.0d0; psi_n(:,:,nz) = 0.0d0
+
+    ! ノルムの規格化
+    norm_psi = 0.0d0
+    do k = 2, nz-1
+        do j = 2, ny-1
+            do i = 2, nx-1
+                norm_psi = norm_psi + abs(psi_n(i,j,k))**2
+            end do
+        end do
+    end do
+    ! 3次元積分なので dx*dy*dz
+    norm_psi = dsqrt(norm_psi * dx * dy * dz)
+    psi_n = psi_n / norm_psi
+
+    ! 初期化学ポテンシャル mu = 0.0d0
+    mu = 0.0d0
+
+    ! メインループ
+    do n_main = 1, max_iter_main
+        psi_iter = psi_n
+
+        ! CN法の反復
+        delta_sub = 1.0d0
+        do while (delta_sub > epsilon_sub) 
+            
+            ! 差分（収束判定用）
+            delta_sub = 0.0d0
+            
+            do k = 2, nz-1
+                do j = 2, ny-1
+                    do i = 2, nx-1
+                        
+                        v_ijk_n    = pot_V(i,j,k) + g * abs(psi_n(i,j,k))**2
+                        v_ijk_iter = pot_V(i,j,k) + g * abs(psi_iter(i,j,k))**2
+
+                        ! 3次元ラプラシアン ∇^2 = ψi+1 + ψi-1 + ψj+1 + ψj-1 + ψk+1 + ψk-1 -6ψijk ただし, -6の部分は分母denominatorの方に入れている.
+                        neighbors_n = psi_n(i+1,j,k) + psi_n(i-1,j,k) + &
+                                      psi_n(i,j+1,k) + psi_n(i,j-1,k) + &
+                                      psi_n(i,j,k+1) + psi_n(i,j,k-1)
+                                      
+                        neighbors_iter = psi_iter(i+1,j,k) + psi_iter(i-1,j,k) + &
+                                         psi_iter(i,j+1,k) + psi_iter(i,j-1,k) + &
+                                         psi_iter(i,j,k+1) + psi_iter(i,j,k-1)
+
+                        ! 右辺 (既知の時刻 n の項)
+                        rhs_n = (1.0d0 - (dt/2.0d0) * (6.0d0/dx**2 + v_ijk_n - mu)) * psi_n(i,j,k) + (dt / (2.0d0 * dx**2)) * neighbors_n
+
+                        ! 右辺 (反復中の時刻 n+1 の項: 隣接成分のみ)
+                        rhs_iter = (dt / (2.0d0 * dx**2)) * neighbors_iter
+
+                        ! 分母 (反復中の時刻 n+1 の項: 対角成分)
+                        denominator = 1.0d0 + (dt/2.0d0) * (6.0d0/dx**2 + v_ijk_iter - mu)
+
+                        ! 更新
+                        psi_iter_new(i,j,k) = (rhs_n + rhs_iter) / denominator
+                        
+                        delta_sub = delta_sub + abs(psi_iter_new(i,j,k) - psi_iter(i,j,k))**2
+                    end do
+                end do
+            end do
+            
+            delta_sub = delta_sub * dx * dy * dz
+            if (delta_sub < epsilon_sub) exit
+
+            psi_iter = psi_iter_new
+        end do
+
+        ! 規格化
+        norm_psi = 0.0d0
+        do k = 2, nz-1
+            do j = 2, ny-1
+                do i = 2, nx-1
+                    norm_psi = norm_psi + abs(psi_iter_new(i,j,k))**2
+                end do
+            end do
+        end do
+        norm_psi = dsqrt(norm_psi * dx * dy * dz)
+        psi_np1 = psi_iter_new / norm_psi
+
+        ! 化学ポテンシャルの更新 (10ステップごと)
+        if (mod(n_main, 10) == 0) then
+            mu = 0.0d0
+            do k = 2, nz-1
+                do j = 2, ny-1
+                    do i = 2, nx-1
+                        ! ラプラシアン
+                        laplacian = (psi_np1(i+1,j,k) + psi_np1(i-1,j,k) + &
+                                     psi_np1(i,j+1,k) + psi_np1(i,j-1,k) + &
+                                     psi_np1(i,j,k+1) + psi_np1(i,j,k-1) - &
+                                     6.0d0*psi_np1(i,j,k)) / (dx**2)
+                        
+                        ! -ψ* ∇^2 + V|ψ|^2 + g|ψ|^4
+                        mu = mu + real(-conjg(psi_np1(i,j,k)) * laplacian ) + pot_V(i,j,k) * abs(psi_np1(i,j,k))**2 + g * abs(psi_np1(i,j,k))**4
+                    end do
+                end do
+            end do
+            mu = mu * dx * dy * dz
+            print *, "n=", n_main, " mu=", mu
+        end if
+
+        ! --- メインループ収束判定 ---
+        delta_main = 0.0d0
+        do k = 2, nz-1
+            do j = 2, ny-1
+                do i = 2, nx-1
+                    delta_main = delta_main + abs(psi_np1(i,j,k) - psi_n(i,j,k))**2
+                end do
+            end do
+        end do
+        delta_main = (delta_main * dx * dy * dz) / dt
+
+        if (delta_main < epsilon_main) then
+            print *, "収束しました。 n=", n_main, " mu=", mu
+            exit
+        end if
+
+        psi_n = psi_np1
+        
+
+    end do
+
+    ! --- 結果出力 (断面 z=0 のみ出力) ---
+    ! 全データは大きすぎるため、k = nz/2 (z=0付近) の平面を出力します
+    open(unit=10, file='g5_cn_3d_slice64.txt', status='replace')
+    k = nz / 2
+    do j = 1, ny
+        do i = 1, nx
+            write(10, fmt='(3es19.10)') x(i), y(j), abs(psi_n(i,j,k))**2
+        end do
+        write(10, *) "" ! Gnuplot用: yが変わるたびに改行（pm3d map用）
+    end do
+    close(10)
+
+
+    norm_psi = 0.0d0
+    do k = 1, nz
+        do j = 1, ny
+            do i = 1, nx
+                norm_psi = norm_psi + abs(psi_n(i,j,k))**2
+            end do
+        end do
+    end do
+    print *, "終状態:", norm_psi * dx * dy * dz
+
+    print *, "Finish."
+    print *, "Output: g5_cn_3d_slice64.txt (z=0 plane)"
+
+end program gp_cn_3d
